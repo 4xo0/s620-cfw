@@ -168,7 +168,35 @@ static void agc_update(int amp)
 }
 
 // Position estimator: a, b, c = amplitudes of the coil before, at and after the peak; s = coil pitch.
-// The offset inside the coil is the average of a168() and either an edge rule or alt().
+// 3-coil Gaussian (log-parabolic) estimator: needs only 3 coils (no outer ext coil), enabling 4-coil/axis
+// (8-coil total) true dual-axis 1000 Hz X+Y.
+static const uint16_t log2_lut[256] = {
+       0,   23,   46,   69,   92,  114,  137,  159,  182,  204,  226,  249,  271,  293,  315,  336,
+     358,  380,  402,  423,  445,  466,  487,  508,  530,  551,  572,  593,  613,  634,  655,  675,
+     696,  716,  737,  757,  778,  798,  818,  838,  858,  878,  898,  918,  937,  957,  977,  996,
+    1016, 1035, 1054, 1074, 1093, 1112, 1131, 1150, 1169, 1188, 1207, 1226, 1244, 1263, 1282, 1300,
+    1319, 1337, 1355, 1374, 1392, 1410, 1428, 1446, 1465, 1483, 1500, 1518, 1536, 1554, 1572, 1589,
+    1607, 1624, 1642, 1659, 1677, 1694, 1712, 1729, 1746, 1763, 1780, 1797, 1814, 1831, 1848, 1865,
+    1882, 1899, 1915, 1932, 1949, 1965, 1982, 1998, 2015, 2031, 2047, 2064, 2080, 2096, 2112, 2128,
+    2145, 2161, 2177, 2192, 2208, 2224, 2240, 2256, 2272, 2287, 2303, 2319, 2334, 2350, 2365, 2381,
+    2396, 2411, 2427, 2442, 2457, 2472, 2488, 2503, 2518, 2533, 2548, 2563, 2578, 2593, 2608, 2622,
+    2637, 2652, 2667, 2681, 2696, 2711, 2725, 2740, 2754, 2769, 2783, 2798, 2812, 2826, 2841, 2855,
+    2869, 2883, 2897, 2911, 2926, 2940, 2954, 2968, 2982, 2995, 3009, 3023, 3037, 3051, 3065, 3078,
+    3092, 3106, 3119, 3133, 3146, 3160, 3174, 3187, 3200, 3214, 3227, 3241, 3254, 3267, 3280, 3294,
+    3307, 3320, 3333, 3346, 3359, 3373, 3386, 3399, 3412, 3424, 3437, 3450, 3463, 3476, 3489, 3502,
+    3514, 3527, 3540, 3552, 3565, 3578, 3590, 3603, 3615, 3628, 3640, 3653, 3665, 3678, 3690, 3702,
+    3715, 3727, 3739, 3751, 3764, 3776, 3788, 3800, 3812, 3824, 3836, 3849, 3861, 3873, 3885, 3896,
+    3908, 3920, 3932, 3944, 3956, 3968, 3979, 3991, 4003, 4015, 4026, 4038, 4050, 4061, 4073, 4084,
+};
+
+static inline int log2_q12(int x)
+{
+    if (x <= 1) return 0;
+    int e = 31 - __builtin_clz((uint32_t)x);
+    int m = (e >= 8) ? ((x >> (e - 8)) & 0xFF) : ((x << (8 - e)) & 0xFF);
+    return (e << 12) + log2_lut[m];
+}
+
 static int a168(int a, int b, int c, int s)
 {
     int den = (b - a) + (b - c);
@@ -178,28 +206,18 @@ static int a168(int a, int b, int c, int s)
     return r < 0 ? 0 : r > s ? s : r;
 }
 
-static int alt(int a, int b, int c, int s, int ext)      // ext: the next coil out on the stronger side
+static int estimate_gauss(int a, int b, int c, int s)
 {
-    int r;
-    if (c >= a) {
-        int den = (b - ext) + (c - a);
-        r = (den > 0 ? ((c - a) * s + den / 2) / den : 0) + s / 2;
-    } else {
-        int den = (b - ext) + (a - c);
-        r = s / 2 - (den > 0 ? ((a - c) * s + den / 2) / den : 0);
-    }
+    if (a <= 16 || b <= 16 || c <= 16)
+        return a168(a, b, c, s);
+    int la = log2_q12(a), lb = log2_q12(b), lc = log2_q12(c);
+    int den = 2 * ((lb - la) + (lb - lc));
+    if (den <= 0)
+        return a168(a, b, c, s);
+    int32_t num = (int32_t)(lc - la) * (int32_t)s;
+    int delta = num >= 0 ? (int)((num + den / 2) / den) : (int)((num - den / 2) / den);
+    int r = (s / 2) + delta;
     return r < -0x95 ? -0x95 : r > s + 0x96 ? s + 0x96 : r;
-}
-
-// mode 0: normal coil, 1: second coil of the axis, 2: second-last coil
-static int estimate(int a, int b, int c, int s, int mode, int ext)
-{
-    int e1;
-    if ((mode == 1 && c < a) || (mode == 2 && c > a)) e1 = a168(a, b, c, s);
-    else if (b < c) e1 = s;
-    else if (b < a) e1 = 0;
-    else e1 = alt(a, b, c, s, ext);
-    return (e1 + a168(a, b, c, s) + 1) >> 1;
 }
 
 // Zero-lag spike gate: passes all normal motion through with 0 ms latency.
@@ -271,8 +289,7 @@ static void filter_position(long *x, long *y, int amp_sum, int amp_min, int hove
     *x = sx; *y = sy;
 }
 
-// Adaptive 5-measurement window (1 dedicated dummy + 3 centre coils + 1 outer coil on the stronger side).
-// When 10 measurements fit in 1 USB frame (emr_period_us <= 91 us), both X and Y scan every 1 ms (true 1000 Hz/axis).
+// Fixed 4-measurement window (1 quiet dummy + 3 centre coils): 8 measurements total for both X and Y.
 static int turn_x;                                       // which axis single-axis mode scans next
 static long raw_x, raw_y;                                // latest despiked position per axis
 static int amp_x, amp_y;                                 // latest centre amplitudes
@@ -280,46 +297,36 @@ static int first_scan;
 
 static int dual_axis_fits(void)
 {
-    return emr_period_us > 0 && (8u * (uint32_t)emr_period_us + 2u * (uint32_t)emr_meas_us + 90u) <= 1000u;
+    return CFG(FREQ_EVERY) == 0 && emr_period_us > 0 &&
+           (6u * (uint32_t)emr_period_us + 2u * (uint32_t)emr_meas_us + 65u) <= 1000u;
 }
 
 static void scan_y(void)
 {
     emr_grid_reset();
-    // Dummy burst with same TX coil (pre-rings the pen) and a quiet outer RX coil (avoids charging the peak detector before m0)
     int dy = pos_y >= 3 ? pos_y - 3 : pos_y + 3;
     (void)emr_measure(&X_COILS[pos_x], &Y_COILS[dy], fcur);
 
     int m0 = gy(-1), m1 = gy(0), m2 = gy(1);
-    int a, b, c, ext;
-
-    // Small hysteresis (+24 counts) prevents coil ping-pong when resting right on a coil midpoint
-    if (m0 > m1 + 24 && m0 >= m2 && pos_y > lim_y0) {
-        pos_y--;
-        b = m0; c = m1;
-        a = gy(-1);
-        ext = (a > c) ? gy(-2) : m2;
-    } else if (m2 > m1 + 24 && m2 > m0 && pos_y < lim_y1) {
-        pos_y++;
-        a = m1; b = m2;
-        c = gy(1);
-        ext = (c >= a) ? gy(2) : m0;
-    } else {
-        a = m0; b = m1; c = m2;
-        ext = (c >= a) ? gy(2) : gy(-2);
-    }
 
     int j = pos_y + 1;
     long yy;
     if (j == 1) yy = 0;
     else if (j == Y_COILS_N) yy = Y_MAX;
-    else if (j == 2) yy = estimate(a, b, c, 1197, 1, ext);
-    else if (j == Y_COILS_N - 1) yy = 19122L + estimate(a, b, c, 1198, 2, ext);
-    else yy = 1195L * (j - 3) + 1197 + estimate(a, b, c, 1195, 0, ext);
+    else if (j == 2) yy = estimate_gauss(m0, m1, m2, 1197);
+    else if (j == Y_COILS_N - 1) yy = 19122L + estimate_gauss(m0, m1, m2, 1198);
+    else yy = 1195L * (j - 3) + 1197 + estimate_gauss(m0, m1, m2, 1195);
     if (yy < 0) yy = 0; if (yy > Y_MAX) yy = Y_MAX;
+
+    if (m0 > m1 + 24 && m0 >= m2 && pos_y > lim_y0) pos_y--;
+    else if (m2 > m1 + 24 && m2 > m0 && pos_y < lim_y1) pos_y++;
+
+    int peak = m1;
+    if (m0 > peak) peak = m0;
+    if (m2 > peak) peak = m2;
     raw_y = despike_axis(1, yy);
     ma_out[1] = moving_avg_axis(1, raw_y);
-    amp_y = b;
+    amp_y = peak;
 }
 
 static void scan_x(void)
@@ -329,34 +336,25 @@ static void scan_x(void)
     (void)emr_measure(&Y_COILS[pos_y], &X_COILS[dx], fcur);
 
     int m0 = gx(-1), m1 = gx(0), m2 = gx(1);
-    int a, b, c, ext;
-
-    if (m0 > m1 + 24 && m0 >= m2 && pos_x > lim_x0) {
-        pos_x--;
-        b = m0; c = m1;
-        a = gx(-1);
-        ext = (a > c) ? gx(-2) : m2;
-    } else if (m2 > m1 + 24 && m2 > m0 && pos_x < lim_x1) {
-        pos_x++;
-        a = m1; b = m2;
-        c = gx(1);
-        ext = (c >= a) ? gx(2) : m0;
-    } else {
-        a = m0; b = m1; c = m2;
-        ext = (c >= a) ? gx(2) : gx(-2);
-    }
 
     int k = pos_x + 1;
     long xx;
     if (k == 1) xx = 0;
     else if (k == X_COILS_N) xx = X_MAX;
-    else if (k == 2) xx = estimate(a, b, c, 1183, 1, ext);
-    else if (k == X_COILS_N - 1) xx = 31837L + estimate(a, b, c, 1183, 2, ext);
-    else xx = 1179L * (k - 3) + 1183 + estimate(a, b, c, 1179, 0, ext);
+    else if (k == 2) xx = estimate_gauss(m0, m1, m2, 1183);
+    else if (k == X_COILS_N - 1) xx = 31837L + estimate_gauss(m0, m1, m2, 1183);
+    else xx = 1179L * (k - 3) + 1183 + estimate_gauss(m0, m1, m2, 1179);
     if (xx < 0) xx = 0; if (xx > X_MAX) xx = X_MAX;
+
+    if (m0 > m1 + 24 && m0 >= m2 && pos_x > lim_x0) pos_x--;
+    else if (m2 > m1 + 24 && m2 > m0 && pos_x < lim_x1) pos_x++;
+
+    int peak = m1;
+    if (m0 > peak) peak = m0;
+    if (m2 > peak) peak = m2;
     raw_x = despike_axis(0, xx);
     ma_out[0] = moving_avg_axis(0, raw_x);
-    amp_x = b;
+    amp_x = peak;
 }
 
 // settings changed while running: reset what depends on them
@@ -368,6 +366,7 @@ void pentrack_settings_changed(void)
     ema_inited = 0;
     res_stage = 0;
     res_cooldown = 0;
+    if (CFG(FREQ_EVERY) == 0) { tip = 0; fc = DET_FREQ; }
     area_update();
     if (have_pen && (pos_x < lim_x0 || pos_x > lim_x1 || pos_y < lim_y0 || pos_y > lim_y1))
         have_pen = 0;
@@ -452,8 +451,8 @@ uint32_t pentrack_scan_us(void)
 {
     if (!have_pen) return 0;
     int dual = first_scan || (dual_axis_fits() && !pentrack_res_due() && !res_cooldown);
-    if (dual) return 8u * (uint32_t)emr_period_us + 2u * (uint32_t)emr_meas_us + 16u;
-    return 4u * (uint32_t)emr_period_us + (uint32_t)emr_meas_us + 8u;
+    if (dual) return 6u * (uint32_t)emr_period_us + 2u * (uint32_t)emr_meas_us + 16u;
+    return 3u * (uint32_t)emr_period_us + (uint32_t)emr_meas_us + 8u;
 }
 
 int pentrack_step(pen_sample_t *s)
@@ -474,7 +473,8 @@ int pentrack_step(pen_sample_t *s)
     }
 
     fcur = fc;
-    int passes = (first_scan || (dual_axis_fits() && !pentrack_res_due() && !res_cooldown)) ? 2 : 1;
+    int was_cd = res_cooldown;
+    int passes = (first_scan || (dual_axis_fits() && !pentrack_res_due() && !was_cd)) ? 2 : 1;
     first_scan = 0;
     res_cooldown = 0;                                    // cooldown frame completed its quiet recovery before this scan
     int scanned;
@@ -507,9 +507,10 @@ int pentrack_step(pen_sample_t *s)
         return 1;
     }
 
-    if (++phase >= CFG(FREQ_EVERY)) {
+    int fe = CFG(FREQ_EVERY);
+    if (fe > 0 && res_stage == 0 && !was_cd && ++phase >= fe) {
         phase = 0;
-        if (res_stage == 0) res_stage = 1;            // start a 3-step post-scan resonance check
+        res_stage = 1;            // start a 3-step post-scan resonance check
     }
 
     int f_rest256 = 256 * CFG(F_REST) / 1000, f_full256 = 256 * CFG(F_FULL) / 1000;

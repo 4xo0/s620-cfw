@@ -22,7 +22,7 @@
     X(PRESSURE_GRADED,   0,   0,    1, "0 = pressure is only 0 / 8191 (tip up / down), 1 = graded from the resonance shift") \
     X(FLIP_X,            0,   0,    1, "Mirror the X axis") \
     X(FLIP_Y,            1,   0,    1, "Mirror the Y axis") \
-    X(FREQ_EVERY,        6,   1,  100, "Resonance (pressure) check every N reports") \
+    X(FREQ_EVERY,        6,   0,  100, "Resonance (pressure) check every N reports (0 = off, 100% dual-axis)") \
     X(DET_THRESHOLD,   200,  20, 2000, "Pen search: amplitude that counts as a pen") \
     X(LOST_THRESHOLD,  150,  20, 2000, "Tracking: amplitude below which the pen counts as gone (raised automatically above the leakage)") \
     X(AMP_HIGH,       3700,1000, 4095, "Limiter: shorten the burst above this amplitude") \
