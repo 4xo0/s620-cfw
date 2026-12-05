@@ -94,7 +94,7 @@ static void led_init(void)
 {
     RCU_AHBEN |= (1u << 17);                                 // GPIOA clock
     GPIOA_CTL = (GPIOA_CTL & ~(3u << 4)) | (1u << 4);        // PA2 output
-    GPIOA_OSPD |= (3u << 4);
+    GPIOA_OSPD &= ~(3u << 4);                                // lowest slew rate (PA2 is next to ADC PA4)
 }
 
 // The LED is active-low
@@ -107,12 +107,14 @@ static void led(int on)
     GPIOA_BOP = on ? (1u << 18) : (1u << 2);
 }
 
-// PWM brightness on TIMER1 CH2 (PA2), 100 Hz
+// PWM brightness on TIMER1 CH2 (PA2), 18 kHz (static GPIO at 0 / 1000 for zero switching noise)
 static void led_pwm(int brightness)
 {
+    if (brightness <= 0)    { led(0); return; }
+    if (brightness >= 1000) { led(1); return; }
     if (!led_pwm_on) {
         RCU_APB1EN |= 1u;
-        T1_PSC = 719; T1_CAR = 999;
+        T1_PSC = 3; T1_CAR = 999;                            // 72 MHz / 4 / 1000 = 18 kHz
         T1_CHCTL1 = (T1_CHCTL1 & ~0xFFu) | 0x68;             // CH2: PWM mode 0
         T1_CHCTL2 |= 1u << 8;                                // CH2 output on
         T1_CH2CV = 1000;
@@ -202,9 +204,11 @@ static int status_led(uint32_t t, int n, int m)
     return 0;
 }
 
-// One report per USB frame with the freshest sample. Also called from inside the long resonance check so no frame is missed.
+// One report per USB frame with the freshest sample, phase-locked to USB SOF.
 static pen_sample_t latest;
 static int have_latest, sof_pending, rate_credit;
+static uint32_t last_sof_cyc;
+static int sof_synced, frame_scanned;
 
 static uint8_t key_mask;
 static int key_pending;
@@ -212,6 +216,9 @@ static int key_pending;
 static void service_usb(void)
 {
     if (usb_sof()) {                                 // a report slot opens on MAX_RATE of every 1000 frames
+        last_sof_cyc = DWT_CYCCNT;
+        sof_synced = 1;
+        frame_scanned = 0;                           // new 1 ms frame: arm next JIT scan
         rate_credit += CFG(MAX_RATE);
         if (rate_credit >= 1000) { rate_credit -= 1000; sof_pending = 1; }
     }
@@ -224,11 +231,15 @@ static void service_usb(void)
         }
     }
     if (have_latest && sof_pending) {
-        sof_pending = 0;
-        int rc;
-        rc = pen_send(latest.x, latest.y, latest.pressure, latest.in_range, latest.tip, 0, 0);
-        if (rc == 0) have_latest = 0;
+        int rc = pen_send(latest.x, latest.y, latest.pressure, latest.in_range, latest.tip, 0, 0);
+        if (rc == 0) { have_latest = 0; sof_pending = 0; }
     }
+}
+
+static void idle_hook(void)
+{
+    usb_poll();
+    service_usb();
 }
 
 int main(void)
@@ -251,35 +262,88 @@ int main(void)
         fault_code(3 + urc);                                 // codes 4..6
 
     millis_start();
-    pentrack_idle_hook = service_usb;
+    pentrack_idle_hook = idle_hook;
     for (;;) {
         int st = usb_poll();
         uint32_t now = millis();
         if (st == USB_STATE_CONFIGURED) {
             static int in_range;
             static uint32_t next_key_poll;
-            if ((int32_t)(now - next_key_poll) >= 0) {
-                next_key_poll = now + (uint32_t)CFG(KEY_POLL_MS);
-                uint8_t k = CFG(KEYS_ENABLED) ? keys_read() : 0;
-                if (k != key_mask) { key_mask = k; key_pending = 1; }
-            }
-            {   // bright while the pen is tracked or a key is down
-                int bright = in_range || key_mask ? CFG(LED_ACTIVE) : CFG(LED_IDLE);
-                if (bright != led_last) { led_pwm(bright); led_last = bright; }
-            }
-            pen_sample_t ps;
-            if (pentrack_step(&ps)) {
-                in_range = ps.in_range;
-                latest = ps; have_latest = 1;              // more samples than frames: keep the freshest
-            }
             service_usb();
             if (settings_service()) {                      // new values from the host
                 emr_configure();
                 pentrack_settings_changed();
                 led_last = -1;
+                frame_scanned = 0;
             }
+            {   // bright while the pen is tracked or a key is down
+                int bright = in_range || key_mask ? CFG(LED_ACTIVE) : CFG(LED_IDLE);
+                if (bright != led_last) { led_pwm(bright); led_last = bright; }
+            }
+
+            if (!pentrack_has_pen()) {
+                if ((int32_t)(now - next_key_poll) >= 0) {
+                    next_key_poll = now + (uint32_t)CFG(KEY_POLL_MS);
+                    uint8_t k = CFG(KEYS_ENABLED) ? keys_read() : 0;
+                    if (k != key_mask) { key_mask = k; key_pending = 1; }
+                }
+                pen_sample_t ps;
+                if (pentrack_step(&ps)) {
+                    in_range = ps.in_range;
+                    latest = ps; have_latest = 1;
+                }
+                service_usb();
+                continue;
+            }
+
+            // Already scanned the sample for the upcoming SOF: spin quietly servicing USB until SOF arrives.
+            if (sof_synced && frame_scanned && (DWT_CYCCNT - last_sof_cyc) < 1150u * 72u)
+                continue;
+
+            uint32_t my_sof = last_sof_cyc;
+            int do_res = pentrack_res_due();
+
+            // Quiet post-SOF housekeeping slot: poll keys on non-resonance frames while USB IN transmits.
+            if (!do_res && (int32_t)(now - next_key_poll) >= 0) {
+                next_key_poll = now + (uint32_t)CFG(KEY_POLL_MS);
+                uint8_t k = CFG(KEYS_ENABLED) ? keys_read() : 0;
+                if (k != key_mask) { key_mask = k; key_pending = 1; }
+            }
+
+            // On normal frames: JIT-start to finish ~22 us before SOF (minimum latency, silent USB bus).
+            // On resonance frames: start as late as possible while finishing res_step ~40 us before SOF,
+            // maximizing both USB quiet separation before the scan and PB_GAIN=0 recovery across SOF.
+            uint32_t scan_us = pentrack_scan_us();
+            uint32_t lead_us = scan_us + 22u;
+            uint32_t wait_until_cyc;
+            if (do_res) {
+                uint32_t res_us = (uint32_t)CFG(GAIN_SETTLE_US) + ((uint32_t)CFG(FREQ_BURST) * 5u) / 2u + 2u * (uint32_t)CFG(SETTLE) + 15u;
+                uint32_t total = scan_us + res_us + 40u;
+                wait_until_cyc = (total < 1000u) ? ((1000u - total) * 72u) : 0u;
+            } else {
+                wait_until_cyc = (lead_us < 960u) ? ((1000u - lead_us) * 72u) : 0u;
+            }
+            if (sof_synced && wait_until_cyc > 0u) {
+                while (last_sof_cyc == my_sof && (DWT_CYCCNT - my_sof) < wait_until_cyc) {
+                    usb_poll();
+                    service_usb();
+                }
+            }
+
+            pen_sample_t ps;
+            if (pentrack_step(&ps)) {
+                in_range = ps.in_range;
+                latest = ps; have_latest = 1;
+            }
+            service_usb();
+            if (do_res)
+                pentrack_res_step();
+            frame_scanned = 1;
+            service_usb();
             continue;
         }
+        sof_synced = 0;
+        frame_scanned = 0;
         led_last = -1;
         int n = 1;
         if (st == USB_STATE_ADDRESSED)        n = 4;

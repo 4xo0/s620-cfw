@@ -9,6 +9,7 @@ void delay_ms(uint32_t ms);
 int usb_init(void);
 int usb_poll(void);
 int usb_sof(void);        // 1 once per USB frame (1 ms)
+int usb_tx_busy(void);    // 1 while the active pen IN endpoint still has an untransmitted packet
 // 0 = host has not chosen, 8 = raw vendor reports, 10 = digitizer reports
 int usb_report_mode(void);
 // Sends a report on endpoint 1 (raw pen), 2 (digitizer) or 3 (keyboard). 0 = queued, <0 = dropped.

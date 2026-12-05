@@ -10,7 +10,8 @@ extern uint16_t emr_settle_a;    // after the burst, before the receiver switch 
 extern uint16_t emr_settle_b;    // receiver switch closed -> first sample
 extern uint8_t emr_burst_cycles;
 extern uint16_t emr_period_us;
-extern uint8_t emr_mean_n;       // 0 = median of 3 ADC samples, N = mean of N
+extern uint16_t emr_meas_us;     // calibrated single-measurement duration (us)
+extern uint8_t emr_mean_n;       // 0 = trimmed mean of 4 ADC samples, N = mean of N
 
 // 0 = ok, 1 = cycle counter not running
 int emr_init(void);

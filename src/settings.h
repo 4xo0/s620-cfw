@@ -71,7 +71,7 @@ extern uint16_t cfg[SET_COUNT];
 #define CFG(n) ((int)cfg[SET_##n])
 
 // command in payload[0] when writing
-enum { SCMD_NONE = 0, SCMD_APPLY = 1, SCMD_APPLY_SAVE = 2, SCMD_DEFAULTS = 3, SCMD_SAVE = 4, SCMD_RELOAD = 5, SCMD_FACTORY = 6 };
+enum { SCMD_NONE = 0, SCMD_APPLY = 1, SCMD_APPLY_SAVE = 2, SCMD_DEFAULTS = 3, SCMD_SAVE = 4, SCMD_RELOAD = 5, SCMD_FACTORY = 6, SCMD_BOOTLOADER = 7 };
 // status in payload[0] when reading
 #define SSTAT_SAVED_VALID 1u                     // flash holds a valid record
 #define SSTAT_DIRTY       2u                     // running settings differ from the saved ones

@@ -16,6 +16,7 @@ static int pos_x, pos_y;            // tracked coil positions
 static int fc;                      // tracked resonance burst frequency
 static int have_pen, tip;
 static int f256_smooth, phase;
+static int res_stage, res_cooldown, res_sa, res_sb, res_fc;   // post-scan split resonance (1 freq every 2nd frame)
 static int res_invalid_run;         // resonance checks in a row without a peak
 static int release_run, press_run;  // checks in a row that say the tip is up / down
 static uint32_t last_x, last_y;     // last reported position
@@ -23,8 +24,10 @@ static int lim_x0, lim_x1, lim_y0, lim_y1;          // coil positions the tracke
 static long area_x0, area_x1, area_y0, area_y1;     // the active area in raw position units (before mirroring)
 static int was_in;                                  // the last report said "in range"
 static long sx, sy;                 // previous filter output, before flipping
-static int ma_cnt;
-static long ma_x[4], ma_y[4];
+static int ma_cnt[2];
+static long ma_buf[2][4];
+static long ma_out[2];              // latest moving-averaged position per axis
+static int ema_inited;
 
 static uint8_t first_x[X_COILS_N], first_y[Y_COILS_N];   // first position that uses the same physical coil
 static int inited;
@@ -94,6 +97,9 @@ static void restore_fast(struct fastcfg c)
     emr_settle_a = c.sa; emr_settle_b = c.sb; emr_period_us = c.per; emr_mean_n = c.mean; emr_burst_cycles = c.burst;
 }
 
+void (*pentrack_idle_hook)(void);
+#define IDLE_HOOK() do { if (pentrack_idle_hook) pentrack_idle_hook(); } while (0)
+
 static int search(void)
 {
     struct fastcfg saved = use_slow();
@@ -103,10 +109,12 @@ static int search(void)
         ax[i] = first_x[i] == i ? mx(i, DET_FREQ) : ax[first_x[i]];
         if (ax[i] > px) px = ax[i];
     }
+    IDLE_HOOK();
     for (int i = 0; i < Y_COILS_N; i++) {
         ay[i] = first_y[i] == i ? my(i, DET_FREQ) : ay[first_y[i]];
         if (ay[i] > py) py = ay[i];
     }
+    IDLE_HOOK();
     restore_fast(saved);
     for (int i = 0; i < X_COILS_N; i++) if (i < lim_x0 || i > lim_x1) ax[i] = 0;     // ignore coils outside the active area
     for (int i = 0; i < Y_COILS_N; i++) if (i < lim_y0 || i > lim_y1) ay[i] = 0;
@@ -165,7 +173,8 @@ static int a168(int a, int b, int c, int s)
 {
     int den = (b - a) + (b - c);
     if (den <= 0) return s / 2;
-    int r = (b - a) * s / den;
+    int num = (b - a) * s;
+    int r = num >= 0 ? (num + den / 2) / den : (num - den / 2) / den;
     return r < 0 ? 0 : r > s ? s : r;
 }
 
@@ -174,10 +183,10 @@ static int alt(int a, int b, int c, int s, int ext)      // ext: the next coil o
     int r;
     if (c >= a) {
         int den = (b - ext) + (c - a);
-        r = (den > 0 ? (c - a) * s / den : 0) + s / 2;
+        r = (den > 0 ? ((c - a) * s + den / 2) / den : 0) + s / 2;
     } else {
         int den = (b - ext) + (a - c);
-        r = s / 2 - (den > 0 ? (a - c) * s / den : 0);
+        r = s / 2 - (den > 0 ? ((a - c) * s + den / 2) / den : 0);
     }
     return r < -0x95 ? -0x95 : r > s + 0x96 ? s + 0x96 : r;
 }
@@ -190,39 +199,48 @@ static int estimate(int a, int b, int c, int s, int mode, int ext)
     else if (b < c) e1 = s;
     else if (b < a) e1 = 0;
     else e1 = alt(a, b, c, s, ext);
-    return (e1 + a168(a, b, c, s)) >> 1;
+    return (e1 + a168(a, b, c, s) + 1) >> 1;
 }
 
-// Median of the last three positions: removes single bad measurements (about 0.5% are off) and delays real movement by about one report.
-static long med3(long a, long b, long c)
-{
-    long lo = a < b ? a : b, hi = a < b ? b : a;
-    long m = hi < c ? hi : c;
-    return lo > m ? lo : m;
-}
-
-static long spike_hist[2][3];
-static int spike_cnt[2];
+// Zero-lag spike gate: passes all normal motion through with 0 ms latency.
+// Only suppresses an isolated single-sample acceleration glitch (> 4 mm in 1 update) for 1 sample.
+static long spike_prev[2], spike_prev2[2];
+static int spike_cnt[2], spike_held[2];
 static long despike_axis(int ax, long v)                  // call only when the axis has a new value
 {
-    if (spike_cnt[ax] < 3) spike_cnt[ax]++;
-    spike_hist[ax][2] = spike_hist[ax][1]; spike_hist[ax][1] = spike_hist[ax][0]; spike_hist[ax][0] = v;
-    return spike_cnt[ax] >= 3 ? med3(spike_hist[ax][0], spike_hist[ax][1], spike_hist[ax][2]) : v;
+    if (spike_cnt[ax] < 2) {
+        spike_prev2[ax] = spike_prev[ax];
+        spike_prev[ax] = v;
+        spike_cnt[ax]++;
+        spike_held[ax] = 0;
+        return v;
+    }
+    long pred = 2 * spike_prev[ax] - spike_prev2[ax];
+    long err = v > pred ? v - pred : pred - v;
+    if (err > 800 && !spike_held[ax]) {
+        spike_held[ax] = 1;
+        return spike_prev[ax];
+    }
+    spike_held[ax] = 0;
+    spike_prev2[ax] = spike_prev[ax];
+    spike_prev[ax] = v;
+    return v;
 }
 
-// Position filter: moving average, then an exponential filter,
+// Position filter: per-axis moving average (called on axis update), then an exponential filter,
 // with a hover dead-zone that freezes the output for tiny movements.
-static long moving_avg(long *buf, long v, int cnt)
+static long moving_avg_axis(int ax, long v)
 {
-    long sum = 0;
-    if (cnt <= CFG(SMOOTH_MA)) {
-        for (int i = 0; i < cnt - 1; i++) sum += buf[i];
-        buf[cnt - 1] = v;
-        return (sum + v) / cnt;
+    int n = CFG(SMOOTH_MA);
+    if (ma_cnt[ax] < n) {
+        ma_buf[ax][ma_cnt[ax]++] = v;
+    } else {
+        for (int i = 0; i < n - 1; i++) ma_buf[ax][i] = ma_buf[ax][i + 1];
+        ma_buf[ax][n - 1] = v;
     }
-    for (int i = 0; i < CFG(SMOOTH_MA) - 1; i++) { buf[i] = buf[i + 1]; sum += buf[i]; }
-    buf[CFG(SMOOTH_MA) - 1] = v;
-    return (sum + v) / CFG(SMOOTH_MA);
+    long sum = 0;
+    for (int i = 0; i < ma_cnt[ax]; i++) sum += ma_buf[ax][i];
+    return (sum + ma_cnt[ax] / 2) / ma_cnt[ax];
 }
 
 static long ema(long cur, long prev, int w)
@@ -234,82 +252,111 @@ static long ema(long cur, long prev, int w)
 
 static void filter_position(long *x, long *y, int amp_sum, int amp_min, int hover)
 {
-    if (ma_cnt <= CFG(SMOOTH_MA)) ma_cnt++;
-    long ax = moving_avg(ma_x, *x, ma_cnt), ay = moving_avg(ma_y, *y, ma_cnt);
-    if (ma_cnt < 2) { sx = ax; sy = ay; }
+    long ax = *x, ay = *y;
+    if (!ema_inited) { sx = ax; sy = ay; ema_inited = 1; }
     long speed = (ax > sx ? ax - sx : sx - ax) + (ay > sy ? ay - sy : sy - ay);
     // Dead-zone radius depends on signal strength. The two stronger bands are wider than the original's (20, 60) because this scan is noisier.
     int freeze = hover && ((amp_sum > 0x5aa && speed <= CFG(HOVER_ZONE_HI)) ||
                            (amp_sum > 0x320 && amp_sum <= 0x5aa && speed <= CFG(HOVER_ZONE_MID)) ||
-                           (amp_sum > 0xc8 && amp_sum <= 0x320 && speed <= CFG(HOVER_ZONE_LO)));
+                           (amp_sum <= 0x320 && speed <= CFG(HOVER_ZONE_LO)));
     // weaker signal = more smoothing
     int w = CFG(SMOOTH_EMA);
     if (amp_min < CFG(SMOOTH_FULL_AMP)) {
-        w = CFG(SMOOTH_EMA) * amp_min / CFG(SMOOTH_FULL_AMP);
-        if (w < CFG(SMOOTH_MIN_W)) w = CFG(SMOOTH_MIN_W);
+        int min_w = CFG(SMOOTH_MIN_W);
+        if (min_w > w) min_w = w;
+        w = w * amp_min / CFG(SMOOTH_FULL_AMP);
+        if (w < min_w) w = min_w;
     }
     if (!freeze) { sx = ema(ax, sx, w); sy = ema(ay, sy, w); }
     *x = sx; *y = sy;
 }
 
-// One axis per report, alternating Y and X, so each axis updates every second report (this is what makes ~1000 Hz possible).
-// A window is 6 coils around the pen, measured back to back and re-centred on the strongest one.
-static int turn_x;                                       // which axis the next report scans
-static int win_x[5], win_y[5];                           // latest windows
+// Adaptive 5-measurement window (1 dedicated dummy + 3 centre coils + 1 outer coil on the stronger side).
+// When 10 measurements fit in 1 USB frame (emr_period_us <= 91 us), both X and Y scan every 1 ms (true 1000 Hz/axis).
+static int turn_x;                                       // which axis single-axis mode scans next
 static long raw_x, raw_y;                                // latest despiked position per axis
 static int amp_x, amp_y;                                 // latest centre amplitudes
 static int first_scan;
 
+static int dual_axis_fits(void)
+{
+    return emr_period_us > 0 && (8u * (uint32_t)emr_period_us + 2u * (uint32_t)emr_meas_us + 90u) <= 1000u;
+}
+
 static void scan_y(void)
 {
-    int by[6], oy;
-    emr_grid_reset();                            // the first coil of a window is a dummy, so start the grid right away
-    for (int i = 0; i < 6; i++) by[i] = gy(i - 3);
-    int iy = 0;
-    for (int i = 1; i < 6; i++) if (by[i] > by[iy]) iy = i;
-    int sy_ = 0;
-    if (iy <= 2 && pos_y > 0) sy_ = -1; else if (iy >= 4 && pos_y < Y_COILS_N - 1) sy_ = 1;
-    oy = sy_ < 0 ? 0 : sy_ > 0 ? 2 : 1;
-    for (int i = 0; i < 5; i++) win_y[i] = oy + i < 6 ? by[oy + i] : 0;
-    if (pos_y + sy_ < lim_y0 || pos_y + sy_ > lim_y1) sy_ = 0;      // keep the window centre inside the active area
-    pos_y += sy_;
-    int ya = win_y[1], y1 = win_y[2], yc = win_y[3], ye = yc >= ya ? win_y[4] : win_y[0];
+    emr_grid_reset();
+    // Dummy burst with same TX coil (pre-rings the pen) and a quiet outer RX coil (avoids charging the peak detector before m0)
+    int dy = pos_y >= 3 ? pos_y - 3 : pos_y + 3;
+    (void)emr_measure(&X_COILS[pos_x], &Y_COILS[dy], fcur);
+
+    int m0 = gy(-1), m1 = gy(0), m2 = gy(1);
+    int a, b, c, ext;
+
+    // Small hysteresis (+24 counts) prevents coil ping-pong when resting right on a coil midpoint
+    if (m0 > m1 + 24 && m0 >= m2 && pos_y > lim_y0) {
+        pos_y--;
+        b = m0; c = m1;
+        a = gy(-1);
+        ext = (a > c) ? gy(-2) : m2;
+    } else if (m2 > m1 + 24 && m2 > m0 && pos_y < lim_y1) {
+        pos_y++;
+        a = m1; b = m2;
+        c = gy(1);
+        ext = (c >= a) ? gy(2) : m0;
+    } else {
+        a = m0; b = m1; c = m2;
+        ext = (c >= a) ? gy(2) : gy(-2);
+    }
+
     int j = pos_y + 1;
     long yy;
     if (j == 1) yy = 0;
     else if (j == Y_COILS_N) yy = Y_MAX;
-    else if (j == 2) yy = estimate(ya, y1, yc, 1197, 1, ye);
-    else if (j == Y_COILS_N - 1) yy = 19122L + estimate(ya, y1, yc, 1198, 2, ye);
-    else yy = 1195L * (j - 3) + 1197 + estimate(ya, y1, yc, 1195, 0, ye);
+    else if (j == 2) yy = estimate(a, b, c, 1197, 1, ext);
+    else if (j == Y_COILS_N - 1) yy = 19122L + estimate(a, b, c, 1198, 2, ext);
+    else yy = 1195L * (j - 3) + 1197 + estimate(a, b, c, 1195, 0, ext);
     if (yy < 0) yy = 0; if (yy > Y_MAX) yy = Y_MAX;
     raw_y = despike_axis(1, yy);
-    amp_y = y1;
+    ma_out[1] = moving_avg_axis(1, raw_y);
+    amp_y = b;
 }
 
 static void scan_x(void)
 {
-    int bx[6], ox;
     emr_grid_reset();
-    for (int i = 0; i < 6; i++) bx[i] = gx(i - 3);
-    int ix = 0;
-    for (int i = 1; i < 6; i++) if (bx[i] > bx[ix]) ix = i;
-    int sx_ = 0;
-    if (ix <= 2 && pos_x > 0) sx_ = -1; else if (ix >= 4 && pos_x < X_COILS_N - 1) sx_ = 1;
-    ox = sx_ < 0 ? 0 : sx_ > 0 ? 2 : 1;
-    for (int i = 0; i < 5; i++) win_x[i] = ox + i < 6 ? bx[ox + i] : 0;
-    if (pos_x + sx_ < lim_x0 || pos_x + sx_ > lim_x1) sx_ = 0;
-    pos_x += sx_;
-    int xa = win_x[1], x1 = win_x[2], xc = win_x[3], xe = xc >= xa ? win_x[4] : win_x[0];
+    int dx = pos_x >= 3 ? pos_x - 3 : pos_x + 3;
+    (void)emr_measure(&Y_COILS[pos_y], &X_COILS[dx], fcur);
+
+    int m0 = gx(-1), m1 = gx(0), m2 = gx(1);
+    int a, b, c, ext;
+
+    if (m0 > m1 + 24 && m0 >= m2 && pos_x > lim_x0) {
+        pos_x--;
+        b = m0; c = m1;
+        a = gx(-1);
+        ext = (a > c) ? gx(-2) : m2;
+    } else if (m2 > m1 + 24 && m2 > m0 && pos_x < lim_x1) {
+        pos_x++;
+        a = m1; b = m2;
+        c = gx(1);
+        ext = (c >= a) ? gx(2) : m0;
+    } else {
+        a = m0; b = m1; c = m2;
+        ext = (c >= a) ? gx(2) : gx(-2);
+    }
+
     int k = pos_x + 1;
     long xx;
     if (k == 1) xx = 0;
     else if (k == X_COILS_N) xx = X_MAX;
-    else if (k == 2) xx = estimate(xa, x1, xc, 1183, 1, xe);
-    else if (k == X_COILS_N - 1) xx = 31837L + estimate(xa, x1, xc, 1183, 2, xe);
-    else xx = 1179L * (k - 3) + 1183 + estimate(xa, x1, xc, 1179, 0, xe);
+    else if (k == 2) xx = estimate(a, b, c, 1183, 1, ext);
+    else if (k == X_COILS_N - 1) xx = 31837L + estimate(a, b, c, 1183, 2, ext);
+    else xx = 1179L * (k - 3) + 1183 + estimate(a, b, c, 1179, 0, ext);
     if (xx < 0) xx = 0; if (xx > X_MAX) xx = X_MAX;
     raw_x = despike_axis(0, xx);
-    amp_x = x1;
+    ma_out[0] = moving_avg_axis(0, raw_x);
+    amp_x = b;
 }
 
 // settings changed while running: reset what depends on them
@@ -317,14 +364,97 @@ void pentrack_settings_changed(void)
 {
     burst_n = (uint8_t)CFG(BURST_DEF);
     emr_burst_cycles = burst_n;
-    ma_cnt = 0;
+    ma_cnt[0] = ma_cnt[1] = 0;
+    ema_inited = 0;
+    res_stage = 0;
+    res_cooldown = 0;
     area_update();
+    if (have_pen && (pos_x < lim_x0 || pos_x > lim_x1 || pos_y < lim_y0 || pos_y > lim_y1))
+        have_pen = 0;
     lost_thr = CFG(LOST_THRESHOLD);
     leak_est = 0;
 }
 
-void (*pentrack_idle_hook)(void);
-#define IDLE_HOOK() do { if (pentrack_idle_hook) pentrack_idle_hook(); } while (0)
+static void finish_resonance(int sa, int sb, int sc)
+{
+    int den = sa - 2 * sb + sc;
+    if (den < 0 && sb > sa && sb > sc) {      // peak inside the window: interpolate it
+        int off = 128 * (sa - sc) / den;
+        int f256 = res_fc * 256 + (off < -256 ? -256 : off > 256 ? 256 : off);
+        f256_smooth = (f256_smooth + f256) / 2;
+        if (f256_smooth > res_fc * 256 + 160 && fc < EMR_FREQS - 2) fc++;
+        else if (f256_smooth < res_fc * 256 - 160 && fc > 1) fc--;
+        res_invalid_run = 0;
+    } else {
+        if (res_invalid_run < 100) res_invalid_run++;
+        if (sc > sb && sc >= sa && sb > 0) {      // peak moved out of the window: follow it
+            if (fc < EMR_FREQS - 2) fc++;
+        } else if (sa > sb && sb > 0) {
+            if (fc > 1) fc--;
+        }
+    }
+
+    // Tip is down above TIP_ON, and only if the last two checks found a real peak (without one the value means nothing).
+    if (tip) {
+        // letting go needs several checks in a row, otherwise one noisy check makes a double click
+        int up = res_invalid_run >= CFG(TIP_INVALID_CHECKS) || f256_smooth < 256 * CFG(TIP_OFF) / 1000;
+        if (!up) release_run = 0;
+        else if (++release_run >= CFG(TIP_RELEASE_CHECKS)) tip = 0;
+    } else if (res_invalid_run < 2 && f256_smooth > 256 * CFG(TIP_ON) / 1000) {
+        if (++press_run >= CFG(TIP_PRESS_CHECKS)) {
+            tip = 1;
+            release_run = 0;
+            press_run = 0;
+        }
+    } else {
+        press_run = 0;
+    }
+}
+
+int pentrack_has_pen(void) { return have_pen; }
+int pentrack_res_due(void) { return have_pen && res_stage > 0 && !res_cooldown; }
+
+// Runs ONE of the 3 resonance frequencies (sa / sb / sc) immediately after SOF (t ~ 2..158 us),
+// leaving ~360 us of quiet PB_GAIN=0 recovery before the fixed-phase position scan (~515..980 us).
+void pentrack_res_step(void)
+{
+    if (!have_pen || res_stage == 0) return;
+    const coil_t *cx = &X_COILS[pos_x], *cy = &Y_COILS[pos_y];
+    uint8_t keep_burst = emr_burst_cycles;
+    uint16_t keep_period = emr_period_us;
+    uint8_t keep_mean = emr_mean_n;
+    emr_burst_cycles = (uint8_t)CFG(FREQ_BURST);
+    emr_period_us = 0;
+    emr_mean_n = 1;
+    emr_set_gain(1);
+    delay_us((uint32_t)CFG(GAIN_SETTLE_US));
+    if (res_stage == 1) {
+        res_fc = fc;
+        res_sa = emr_measure(cx, cy, res_fc - 1);
+        res_stage = 2;
+    } else if (res_stage == 2) {
+        res_sb = emr_measure(cx, cy, res_fc);
+        res_stage = 3;
+    } else {
+        int sc = emr_measure(cx, cy, res_fc + 1);
+        res_stage = 0;
+        finish_resonance(res_sa, res_sb, sc);
+    }
+    emr_set_gain(0);
+    emr_burst_cycles = keep_burst;
+    emr_period_us = keep_period;
+    emr_mean_n = keep_mean;
+    emr_grid_reset();
+    res_cooldown = 1;
+}
+
+uint32_t pentrack_scan_us(void)
+{
+    if (!have_pen) return 0;
+    int dual = first_scan || (dual_axis_fits() && !pentrack_res_due() && !res_cooldown);
+    if (dual) return 8u * (uint32_t)emr_period_us + 2u * (uint32_t)emr_meas_us + 16u;
+    return 4u * (uint32_t)emr_period_us + (uint32_t)emr_meas_us + 8u;
+}
 
 int pentrack_step(pen_sample_t *s)
 {
@@ -333,18 +463,20 @@ int pentrack_step(pen_sample_t *s)
     if (!have_pen) {
         if (!search())
             return 0;
-        have_pen = 1; tip = 0; release_run = 0; press_run = 0; f256_smooth = fc * 256; phase = 0; ma_cnt = 0;
-        spike_cnt[0] = spike_cnt[1] = 0;
+        have_pen = 1; tip = 0; release_run = 0; press_run = 0; f256_smooth = fc * 256; phase = 0;
+        res_stage = 0; res_cooldown = 0;
+        ma_cnt[0] = ma_cnt[1] = 0; ema_inited = 0;
+        spike_cnt[0] = spike_cnt[1] = 0; spike_held[0] = spike_held[1] = 0;
         burst_n = (uint8_t)CFG(BURST_DEF);              // the burst length only limits the signal
         emr_burst_cycles = burst_n;
         turn_x = 0; first_scan = 1;                      // the first report scans both axes
         return 0;
     }
 
-    int do_freq = (phase++ % CFG(FREQ_EVERY)) == 0;
     fcur = fc;
-    int passes = first_scan ? 2 : 1;
+    int passes = (first_scan || (dual_axis_fits() && !pentrack_res_due() && !res_cooldown)) ? 2 : 1;
     first_scan = 0;
+    res_cooldown = 0;                                    // cooldown frame completed its quiet recovery before this scan
     int scanned;
     for (int pass = 0; pass < passes; pass++) {
         if (turn_x) { scan_x(); scanned = amp_x; } else { scan_y(); scanned = amp_y; }
@@ -352,11 +484,22 @@ int pentrack_step(pen_sample_t *s)
     }
     int x1 = amp_x, y1 = amp_y;
 
-    agc_update(scanned);
+    if (passes == 2) {
+        int hi = x1 > y1 ? x1 : y1;
+        int lo = x1 < y1 ? x1 : y1;
+        if (hi > CFG(AMP_HIGH) && burst_n > CFG(BURST_MIN)) burst_n--;
+        else if (lo < CFG(AMP_LOW) && burst_n < CFG(BURST_MAX)) burst_n++;
+        emr_burst_cycles = burst_n;
+    } else {
+        agc_update(scanned);
+    }
 
-    if (scanned < lost_thr) {
+    int min_amp = passes == 2 ? (x1 < y1 ? x1 : y1) : scanned;
+    if (min_amp < lost_thr) {
         have_pen = 0;
         tip = 0;
+        res_stage = 0;
+        res_cooldown = 0;
         if (!was_in) return 0;                        // already reported as out of range
         was_in = 0;
         s->in_range = 0; s->tip = 0; s->pressure = 0;
@@ -364,72 +507,18 @@ int pentrack_step(pen_sample_t *s)
         return 1;
     }
 
-    // resonance (pressure) check every few reports
-    if (do_freq) {
-        const coil_t *cx = &X_COILS[pos_x], *cy = &Y_COILS[pos_y];
-        // A long burst gives a narrow frequency response (a short one hardly depends on frequency).
-        // Attenuated gain, because the signal is strong at contact and would clip.
-        uint8_t keep_burst = emr_burst_cycles;
-        uint16_t keep_period = emr_period_us;
-        emr_burst_cycles = (uint8_t)CFG(FREQ_BURST);
-        emr_period_us = 0;                        // long measurements do not fit the grid
-        uint8_t keep_mean = emr_mean_n;
-        emr_mean_n = 1;                           // one sample, it gets averaged over checks anyway
-        emr_set_gain(1);
-        delay_us(CFG(GAIN_SETTLE_US));
-        int sa = emr_measure(cx, cy, fc - 1);
-        IDLE_HOOK();
-        int sb = emr_measure(cx, cy, fc);
-        IDLE_HOOK();
-        int sc = emr_measure(cx, cy, fc + 1);
-        IDLE_HOOK();
-        emr_set_gain(0);
-        emr_burst_cycles = keep_burst;
-        emr_period_us = keep_period;
-        emr_mean_n = keep_mean;
-        delay_us(CFG(GAIN_SETTLE_US) + CFG(FREQ_PAUSE_US));
-        IDLE_HOOK();
-        emr_grid_reset();                         // the position windows start right after the pause
-        int den = sa - 2 * sb + sc;
-        if (den < 0 && sb > sa && sb > sc) {      // peak inside the window: interpolate it
-            int off = 128 * (sa - sc) / den;
-            int f256 = fc * 256 + (off < -256 ? -256 : off > 256 ? 256 : off);
-            f256_smooth = (f256_smooth + f256) / 2;
-            if (f256_smooth > fc * 256 + 160 && fc < EMR_FREQS - 2) fc++;
-            else if (f256_smooth < fc * 256 - 160 && fc > 1) fc--;
-            res_invalid_run = 0;
-        } else {
-            if (res_invalid_run < 100) res_invalid_run++;
-            if (sc > sb && sc >= sa && sb > 0) {      // peak moved out of the window: follow it
-                if (fc < EMR_FREQS - 2) fc++;
-            } else if (sa > sb && sb > 0) {
-                if (fc > 1) fc--;
-            }
-        }
+    if (++phase >= CFG(FREQ_EVERY)) {
+        phase = 0;
+        if (res_stage == 0) res_stage = 1;            // start a 3-step post-scan resonance check
     }
 
-    // Tip is down above resonance index 8, and only if the last two checks found a real peak (without one the value means nothing).
     int f_rest256 = 256 * CFG(F_REST) / 1000, f_full256 = 256 * CFG(F_FULL) / 1000;
     int pr = (f256_smooth - f_rest256) * 8191 / (f_full256 - f_rest256);
     if (pr < 0) pr = 0;
     if (pr > 8191) pr = 8191;
-    if (tip) {
-        // letting go needs several checks in a row, otherwise one noisy check makes a double click
-        int up = res_invalid_run >= CFG(TIP_INVALID_CHECKS) || f256_smooth < 256 * CFG(TIP_OFF) / 1000;
-        if (!up) release_run = 0;
-        else if (do_freq && ++release_run >= CFG(TIP_RELEASE_CHECKS)) tip = 0;
-    } else if (res_invalid_run < 2 && f256_smooth > 256 * CFG(TIP_ON) / 1000) {
-        if (do_freq && ++press_run >= CFG(TIP_PRESS_CHECKS)) {
-            tip = 1;
-            release_run = 0;
-            press_run = 0;
-        }
-    } else {
-        press_run = 0;
-    }
     if (!tip) pr = 0;
 
-    long xx = raw_x, yy = raw_y;
+    long xx = ma_out[0], yy = ma_out[1];
     filter_position(&xx, &yy, x1 + y1, x1 < y1 ? x1 : y1, !tip);      // dead-zone only while hovering
     if (xx > X_MAX) xx = X_MAX;
     if (yy > Y_MAX) yy = Y_MAX;

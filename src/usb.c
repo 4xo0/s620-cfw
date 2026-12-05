@@ -234,8 +234,25 @@ static void stall_ep0(void)
     DOEPCTL(0) |= STALL;
 }
 
+static void ep0_reset_tx(void)
+{
+    ep0_ptr = 0;
+    ep0_left = 0;
+    ep0_zlp = 0;
+    ep0_out_wait = 0;
+    if (DIEPCTL(0) & EPENA) {
+        DIEPCTL(0) |= (1u << 30) | SNAK;
+        for (uint32_t t = 0; t < 50000u && (DIEPCTL(0) & EPENA); t++) { }
+    }
+    GRSTCTL = (0u << 6) | (1u << 5);                         // flush EP0 TX FIFO only (leave EP1..3 untouched)
+    for (uint32_t t = 0; t < 50000u && (GRSTCTL & (1u << 5)); t++) { }
+    DIEPINT(0) = 0xFFu;
+    DOEPINT(0) = 0xFFu;
+}
+
 static void handle_setup(void)
 {
+    ep0_reset_tx();
     uint8_t *s = (uint8_t *)setup;
     uint8_t bmReq = s[0], bReq = s[1];
     uint16_t wValue = s[2] | (s[3] << 8);
@@ -281,7 +298,7 @@ static void handle_setup(void)
     } else if (type == 0x20) {                                 // HID class requests
         switch (bReq) {
         case 0x01:                                              // GET_REPORT
-            if (wValue == (0x0300u | SETTINGS_REPORT_ID) && wLength == sizeof(ep0_tx)) {
+            if (wValue == (0x0300u | SETTINGS_REPORT_ID) && wLength >= sizeof(ep0_tx)) {
                 ep0_tx[0] = SETTINGS_REPORT_ID;
                 settings_fill_report(ep0_tx + 1);
                 ep0_tx[1 + SETTINGS_DIAG] = dbg_sets;
@@ -340,6 +357,12 @@ int usb_sof(void)
     return 0;
 }
 
+int usb_tx_busy(void)
+{
+    int ep = (report_mode == 8) ? 1 : 2;
+    return (DIEPCTL(ep) & EPENA) != 0;
+}
+
 // Handles one entry of the receive FIFO: a SETUP packet, or OUT data (kept if it is part of the settings report)
 static void rx_pop(void)
 {
@@ -370,6 +393,7 @@ int usb_poll(void)
         DOEPCTL(0) |= SNAK;
         DCFG &= ~(0x7Fu << 4);
         pending_addr = 0xFF;
+        report_mode = 0;
         ep0_out_wait = 0;
         deconfigure_endpoints();
         DAINTMSK = 1u | (1u << 16);
@@ -385,40 +409,46 @@ int usb_poll(void)
         DIEPCTL(0) &= ~3u;
         ep0_arm_out();
     }
-    if (GINTSTS & GINT_RXFLVL) rx_pop();
-    if (DOEPINT(0) & (1u << 3)) {
-        DOEPINT(0) = (1u << 3);
-        handle_setup();
-    }
-    if (DOEPINT(0) & 1u) {
-        DOEPINT(0) = 1u;
-        for (int i = 0; ep0_out_wait == 2 && i < 8 && (GINTSTS & GINT_RXFLVL); i++) rx_pop();   // take all received packets first
-        if (ep0_out_wait == 2 && ep0_rx_len < ep0_want) {           // more of the settings report to come
-            DOEPTSIZ(0) = (3u << 29) | (1u << 19) | 64u;
-            DOEPCTL(0) |= EPENA | CNAK;
-        } else if (ep0_out_wait) {
-            if (ep0_out_wait == 2 && ep0_rx_len > 1 && ep0_rx[0] == SETTINGS_REPORT_ID) {
-                dbg_len = (uint8_t)ep0_rx_len;
-                settings_submit(ep0_rx + 1, ep0_rx_len - 1);
-            }
-            ep0_out_wait = 0;
-            ep0_status_in();
-        }
-        else ep0_arm_out();
-    }
-    if (state == USB_STATE_CONFIGURED && (DOEPINT(1) & 1u)) {   // EP1 OUT done: re-arm
-        DOEPINT(1) = 1u;
-        ep1_out_arm();
-    }
+    for (int i = 0; i < 16 && (GINTSTS & GINT_RXFLVL); i++) rx_pop();
+    int have_setup = (DOEPINT(0) & (1u << 3)) != 0;
     if (DIEPINT(0) & 1u) {
         DIEPINT(0) = 1u;
         if (pending_addr != 0xFF) {
             if (pending_addr) state = USB_STATE_ADDRESSED;
             pending_addr = 0xFF;
         }
-        if (ep0_left > 0) ep0_send_chunk();
-        else if (ep0_zlp) { ep0_zlp = 0; ep0_send_chunk(); }
-        else ep0_arm_out();
+        if (!have_setup) {
+            if (ep0_left > 0) ep0_send_chunk();
+            else if (ep0_zlp) { ep0_zlp = 0; ep0_send_chunk(); }
+            else ep0_arm_out();
+        }
+    }
+    if (DOEPINT(0) & 1u) {
+        DOEPINT(0) = 1u;
+        if (!have_setup) {
+            for (int i = 0; ep0_out_wait == 2 && i < 8 && (GINTSTS & GINT_RXFLVL); i++) rx_pop();   // take all received packets first
+            if (ep0_out_wait == 2 && ep0_rx_len < ep0_want) {           // more of the settings report to come
+                DOEPTSIZ(0) = (3u << 29) | (1u << 19) | 64u;
+                DOEPCTL(0) |= EPENA | CNAK;
+            } else if (ep0_out_wait) {
+                if (ep0_out_wait == 2 && ep0_rx_len > 1 && ep0_rx[0] == SETTINGS_REPORT_ID) {
+                    dbg_len = (uint8_t)ep0_rx_len;
+                    settings_submit(ep0_rx + 1, ep0_rx_len - 1);
+                }
+                ep0_out_wait = 0;
+                ep0_status_in();
+            } else {
+                ep0_arm_out();
+            }
+        }
+    }
+    if (have_setup) {
+        DOEPINT(0) = (1u << 3);
+        handle_setup();
+    }
+    if (state == USB_STATE_CONFIGURED && (DOEPINT(1) & 1u)) {   // EP1 OUT done: re-arm
+        DOEPINT(1) = 1u;
+        ep1_out_arm();
     }
     for (int n = 1; n <= 3; n++)
         if (DIEPINT(n) & 1u)

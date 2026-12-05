@@ -45,6 +45,7 @@ uint16_t emr_settle_a = 18;
 uint16_t emr_settle_b = 18;
 uint8_t emr_burst_cycles = 18;
 uint16_t emr_period_us = 130;   // 0 = no grid, otherwise measurements start every emr_period_us
+uint16_t emr_meas_us = 90;      // calibrated single-measurement duration (us)
 static uint32_t next_start;
 uint8_t emr_mean_n = 0;         // 0 = median of 3 samples, N = mean of N samples
 
@@ -71,11 +72,14 @@ static uint16_t emr_calibrate_period(int margin_us)
     uint32_t worst = 0;
     for (int i = 0; i < 8; i++) {
         uint32_t t0 = DWT_CYCCNT;
-        emr_measure(&X_COILS[8], &X_COILS[8], 8);
+        emr_measure(&X_COILS[8], &X_COILS[8], 5);        // freq 5 covers the full valid pen resonance range (fc >= 6)
         uint32_t d = DWT_CYCCNT - t0;
         if (d > worst) worst = d;
     }
-    uint32_t us = (worst + 71u) / 72u + (uint32_t)margin_us;
+    uint32_t meas = (worst + 71u) / 72u;
+    emr_meas_us = (uint16_t)(meas > 250u ? 250u : meas);
+    uint32_t eff_margin = (margin_us < 4) ? 4u : (uint32_t)margin_us;   // floor at 4 us so grid math never overruns
+    uint32_t us = meas + eff_margin;
     return (uint16_t)(us > 250u ? 250u : us);
 }
 
@@ -104,7 +108,7 @@ int emr_init(void)
     GBC(GPIOB) = PB_GAIN;
     GCTL(GPIOA) |= (3u << 8) | 0xFu;             // PA4 (pen signal), PA0/PA1 (keys) analog
 
-    // ADC clock 12 MHz
+    // ADC clock 12 MHz (optimal SNR on GD32F350 SAR ADC)
     RCU_CFG0 = (RCU_CFG0 & ~0xC000u) | 0x8000u;
     RCU_CFG2 |= 0x100u;
 
@@ -116,7 +120,7 @@ int emr_init(void)
     for (uint32_t t = 0; (ADC_CTL1 & (1u << 2)) && t < 1000000u; t++) { }
     ADC_RSQ0 &= ~(0xFu << 20);                   // one conversion
     ADC_RSQ2 = 4;                                // channel 4 = PA4
-    ADC_SAMPT1 = (ADC_SAMPT1 & ~(7u << 12)) | (5u << 12);
+    ADC_SAMPT1 = (ADC_SAMPT1 & ~(7u << 12)) | (2u << 12);   // 13.5 cycles @ 12 MHz (2.17 us/conv, 4 samples = 8.7 us)
     ADC_CTL1 = (ADC_CTL1 & ~(7u << 17) & ~(1u << 11)) | (7u << 17) | (1u << 20) | 1u;   // software trigger
     ADC_CTL0 |= 0x100u;
 
@@ -208,11 +212,13 @@ static void excite(int freq)
     __asm__ volatile("msr primask, %0" :: "r"(primask) : "memory");
 }
 
-static uint16_t median3(uint16_t a, uint16_t b, uint16_t c)
+static uint16_t trimmed_mean4(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
 {
-    uint16_t lo = a < b ? a : b, hi = a < b ? b : a;
-    uint16_t m = hi < c ? hi : c;
-    return lo > m ? lo : m;
+    uint16_t lo = a, hi = a;
+    if (b < lo) lo = b; else if (b > hi) hi = b;
+    if (c < lo) lo = c; else if (c > hi) hi = c;
+    if (d < lo) lo = d; else if (d > hi) hi = d;
+    return (uint16_t)(((uint32_t)a + b + c + d - lo - hi + 1u) >> 1);
 }
 
 static uint8_t grid_fresh;
@@ -237,8 +243,8 @@ uint16_t emr_measure(const coil_t *tx, const coil_t *rx, int freq)
         while ((int32_t)(DWT_CYCCNT - next_start) < 0) { }
         next_start += period;
     }
-    GODR(GPIOB) &= tx->pb_and;
     GODR(GPIOA) = (GODR(GPIOA) & 0xFF1Fu) | tx->pa_or;
+    GODR(GPIOB) &= tx->pb_and;
     excite(freq);
     GODR(GPIOB) |= PB_EN;                                      // all multiplexers off
     GODR(GPIOA) = (GODR(GPIOA) & 0xFF1Fu) | rx->pa_or;
@@ -253,8 +259,8 @@ uint16_t emr_measure(const coil_t *tx, const coil_t *rx, int freq)
         for (int i = 0; i < emr_mean_n; i++) sum += adc_sample();
         result = (uint16_t)(sum / emr_mean_n);
     } else {
-        uint16_t a = adc_sample(), b = adc_sample(), c = adc_sample();
-        result = median3(a, b, c);
+        uint16_t a = adc_sample(), b = adc_sample(), c = adc_sample(), d = adc_sample();
+        result = trimmed_mean4(a, b, c, d);
     }
     GBOP(GPIOB) = PB_RXSW;
     GODR(GPIOB) |= PB_EN;

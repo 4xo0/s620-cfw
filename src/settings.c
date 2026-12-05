@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "settings.h"
 
+#define APP_BASE      0x08004000u
 #define SETTINGS_PAGE 0x0800F800u
 #define MAGIC 0x30323653u                        // "S620"
 
@@ -29,6 +30,7 @@ static const uint16_t HI[SET_COUNT] = {
 static uint16_t saved[SET_COUNT];                // values in the flash record
 static uint8_t saved_valid, failed;
 static uint8_t staged[SETTINGS_PAYLOAD];
+static uint8_t staged_len;
 static volatile uint8_t staged_cmd;              // 0 = nothing queued
 static uint8_t handled;                          // commands handled so far (wraps), lets the host see that a write arrived
 
@@ -91,6 +93,8 @@ static void sanitize(uint16_t *v)
 {
     for (int i = 0; i < SET_COUNT; i++)
         if (v[i] < LO[i]) v[i] = LO[i]; else if (v[i] > HI[i]) v[i] = HI[i];
+    if (v[SET_SMOOTH_MIN_W] > v[SET_SMOOTH_EMA]) v[SET_SMOOTH_MIN_W] = v[SET_SMOOTH_EMA];
+    if (v[SET_AMP_LOW] > v[SET_AMP_HIGH]) v[SET_AMP_LOW] = v[SET_AMP_HIGH];
     if (v[SET_AREA_X0] > v[SET_AREA_X1]) v[SET_AREA_X0] = v[SET_AREA_X1];
     if (v[SET_AREA_Y0] > v[SET_AREA_Y1]) v[SET_AREA_Y0] = v[SET_AREA_Y1];
     if (v[SET_BURST_MIN] > v[SET_BURST_DEF]) v[SET_BURST_MIN] = v[SET_BURST_DEF];
@@ -98,6 +102,7 @@ static void sanitize(uint16_t *v)
     if (v[SET_TIP_OFF] > v[SET_TIP_ON]) v[SET_TIP_OFF] = v[SET_TIP_ON];
     if (v[SET_F_FULL] <= v[SET_F_REST]) v[SET_F_FULL] = (uint16_t)(v[SET_F_REST] + 1);
     if (v[SET_KEY_HI_MIN] > v[SET_KEY_HI_MAX]) v[SET_KEY_HI_MIN] = v[SET_KEY_HI_MAX];
+    if (v[SET_KEY_LO_MAX] > v[SET_KEY_HI_MIN]) v[SET_KEY_LO_MAX] = v[SET_KEY_HI_MIN];
 }
 
 // Reads the flash record into out[]. Returns 1 if it is valid.
@@ -131,6 +136,7 @@ static int save_record(void)
     for (int i = 0; i < 4; i++) rec[co + i] = (uint8_t)(c >> (8 * i));
     int total = (int)co + 4;
     if (flash_erase()) return 1;
+    saved_valid = 0;                                                  // page is now erased until program + verify succeed
     for (int i = 0; i < total; i += 2)
         if (flash_program((uint32_t)i, (uint16_t)(rec[i] | rec[i + 1] << 8))) return 1;
     for (int i = 0; i < total; i++)                                    // verify
@@ -151,9 +157,11 @@ void settings_init(void)
 
 void settings_submit(const uint8_t *p, int len)
 {
+    if (len < 0) len = 0;
     if (len > SETTINGS_PAYLOAD) len = SETTINGS_PAYLOAD;
     for (int i = 0; i < len; i++) staged[i] = p[i];
     for (int i = len; i < SETTINGS_PAYLOAD; i++) staged[i] = 0;
+    staged_len = (uint8_t)len;
     staged_cmd = staged[0];
 }
 
@@ -169,16 +177,40 @@ void settings_fill_report(uint8_t *out)
     for (int i = 0; i < SET_COUNT; i++) { out[4 + 2 * i] = (uint8_t)cfg[i]; out[5 + 2 * i] = (uint8_t)(cfg[i] >> 8); }
 }
 
+// Runs from RAM so erasing page 0x08004000 (the app vector table) cannot fault while executing.
+// Resident 16 KB bootloader (0x08000000..0x08003FFF) and saved settings (0x0800F800) are untouched.
+__attribute__((section(".data"), noinline, noreturn))
+static void reboot_to_dfu(void)
+{
+    __asm__ volatile("cpsid i" ::: "memory");
+    REG(0x50000804u) |= (1u << 1);                                    // USB soft-disconnect (DCTL.SD)
+    if (FMC_CTL & (1u << 7)) { FMC_KEY = 0x45670123u; FMC_KEY = 0xCDEF89ABu; }
+    FMC_STAT = 0x34u;
+    FMC_CTL |= 2u;                                                    // page erase
+    FMC_ADDR = APP_BASE;                                              // invalidate app SP -> bootloader enters DFU
+    FMC_CTL |= 1u << 6;                                               // start
+    while (FMC_STAT & 1u) { }
+    FMC_CTL &= ~2u;
+    FMC_CTL |= 1u << 7;
+    for (volatile uint32_t d = 0; d < 1000000u; d++) { }              // ~50 ms so host sees USB detach
+    REG(0xE000ED0Cu) = 0x05FA0004u;                                   // AIRCR SYSRESETREQ
+    for (;;) { }
+}
+
 int settings_service(void)
 {
     uint8_t cmd = staged_cmd;
     if (!cmd) return 0;
     staged_cmd = 0;
+    if (cmd == SCMD_BOOTLOADER && staged[4] == 0xDFu && staged[5] == 0x55u)
+        reboot_to_dfu();
     handled++;
     int changed = 0;
     if (cmd == SCMD_APPLY || cmd == SCMD_APPLY_SAVE) {
         uint16_t v[SET_COUNT];
+        int max_count = staged_len > 4 ? (staged_len - 4) / 2 : 0;
         int count = staged[2] < SET_COUNT ? staged[2] : SET_COUNT;   // a shorter list from an older tool leaves the rest unchanged
+        if (count > max_count) count = max_count;
         for (int i = 0; i < SET_COUNT; i++) v[i] = i < count ? (uint16_t)(staged[4 + 2 * i] | staged[5 + 2 * i] << 8) : cfg[i];
         sanitize(v);
         for (int i = 0; i < SET_COUNT; i++) { if (v[i] != cfg[i]) changed = 1; cfg[i] = v[i]; }

@@ -1,3 +1,5 @@
 web/firmware/**
 dist/*.py
 node_modules/
+__pycache__/
+tools/bench_backup.json
