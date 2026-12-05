@@ -12,9 +12,9 @@
     X(SMOOTH_MA,         4,   1,    4, "Moving average over the last N reports before the exponential filter") \
     X(SMOOTH_FULL_AMP, 1200, 100, 4095, "Signal amplitude at and above which the exponential filter runs at full weight") \
     X(SMOOTH_MIN_W,     60,   1,  256, "Weakest exponential filter weight (weak signal = more smoothing), /256") \
-    X(HOVER_ZONE_HI,    50,   0, 1000, "Hover dead-zone radius, strong signal (units, 200 = 1 mm)") \
-    X(HOVER_ZONE_MID,   90,   0, 1000, "Hover dead-zone radius, medium signal") \
-    X(HOVER_ZONE_LO,   150,   0, 1000, "Hover dead-zone radius, weak signal") \
+    X(HOVER_ZONE_HI,     0,   0, 1000, "Hover dead-zone radius, strong signal (units, 200 = 1 mm)") \
+    X(HOVER_ZONE_MID,    0,   0, 1000, "Hover dead-zone radius, medium signal") \
+    X(HOVER_ZONE_LO,     0,   0, 1000, "Hover dead-zone radius, weak signal") \
     X(TIP_ON,         7980, 6000,12000, "Tip goes down above this resonance index (x1000; 8050 = 8.05)") \
     X(TIP_OFF,        7770, 6000,12000, "Tip goes up below this resonance index (x1000)") \
     X(F_REST,         7800, 6000,12000, "Resonance index at zero pressure (x1000), only used for graded pressure") \
